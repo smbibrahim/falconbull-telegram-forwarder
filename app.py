@@ -10,7 +10,7 @@ DB_PATH = os.getenv("DB_PATH", "/var/data/falconbull_events.db")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-CLOSE_COMMAND_TEMPLATE = os.getenv("CLOSE_COMMAND_TEMPLATE", "/close")
+CLOSE_COMMAND_TEMPLATE = os.getenv("CLOSE_COMMAND_TEMPLATE", "/close {symbol}")
 DETAILED_EXIT_ENABLED = os.getenv("DETAILED_EXIT_ENABLED", "true").lower() in ("1","true","yes","on")
 MAX_BODY_BYTES = int(os.getenv("MAX_BODY_BYTES", "20000"))
 
