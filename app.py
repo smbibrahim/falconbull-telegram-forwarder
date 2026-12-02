@@ -115,7 +115,7 @@ async def webhook(request:Request):
         detailed=DETAILED_EXIT_ENABLED if flag is None else str(flag).lower() in ("1","true","yes","on")
         if detailed:
             report=pick(p,"detailed_report","exit_report","report","text","alert_message","message")
-            if report and report != command if not stop else bool(report):
+            if report and (stop or report != command):
                 await send_telegram(report)
                 sent.append("detailed_report")
         status="sent:"+",".join(sent) if sent else "suppressed_stop_loss"
