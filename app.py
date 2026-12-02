@@ -99,28 +99,25 @@ async def events(limit:int=25):
 async def webhook(request:Request):
     raw=await request.body()
     if len(raw)>MAX_BODY_BYTES: raise HTTPException(413,"Payload too large")
-    p=parse_body(raw.decode("utf-8",errors="replace"))
+    raw_text=raw.decode("utf-8",errors="replace")
+    p=parse_body(raw_text)
     supplied=request.headers.get("X-Webhook-Secret","") or str(p.get("secret",""))
     if WEBHOOK_SECRET and not hmac.compare_digest(supplied,WEBHOOK_SECRET):
         raise HTTPException(401,"Invalid webhook secret")
-    kind,symbol,strategy,reason,text=classify(p,raw.decode("utf-8",errors="replace"))
-    sent=[]
-    if kind=="exit":
-        stop=reason.lower().replace("_","-") in ("sl","stop-loss","stop loss")
-        if not stop:
-            command=CLOSE_COMMAND_TEMPLATE.replace("{symbol}",symbol).strip()
-            await send_telegram(command)
-            sent.append("close_command")
-        flag=p.get("detailed_exit_enabled",p.get("enable_detailed_exit_notification"))
-        detailed=DETAILED_EXIT_ENABLED if flag is None else str(flag).lower() in ("1","true","yes","on")
-        if detailed:
-            report=pick(p,"detailed_report","exit_report","report","text","alert_message","message")
-            if report and (stop or report != command):
-                await send_telegram(report)
-                sent.append("detailed_report")
-        status="sent:"+",".join(sent) if sent else "suppressed_stop_loss"
-    else:
-        await send_telegram(text)
-        status="forwarded"
-    save_event(raw,kind,symbol,strategy,reason,text,status)
+
+    # Cornix manual-close commands are sent only by Pine's forced-exit events.
+    # TP and SL order-fill alerts are not close commands and must never trigger /close.
+    message=pick(p,"text","alert_message","message","content",default=raw_text).strip()
+    if message.lower().startswith("/close"):
+        await send_telegram(message)
+        kind,symbol,strategy,reason,original=classify(p,raw_text)
+        save_event(raw, "forced_close", symbol, strategy, reason, message, "close_command_forwarded")
+        return JSONResponse({"ok":True,"kind":"forced_close","symbol":symbol,"status":"close_command_forwarded"})
+
+    kind,symbol,strategy,reason,text=classify(p,raw_text)
+    # Entry alerts and detailed exit reports are forwarded as received.
+    # An EXIT JSON object is a report, not an instruction to close a Cornix position.
+    await send_telegram(message or text)
+    status="forwarded"
+    save_event(raw,kind,symbol,strategy,reason,message or text,status)
     return JSONResponse({"ok":True,"kind":kind,"symbol":symbol,"status":status})
