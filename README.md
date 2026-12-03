@@ -2,17 +2,36 @@
 
 Standalone FastAPI webhook relay from TradingView to one shared Telegram channel. It does not connect to Binance or place trades.
 
-## Alert routing
+## Gold and Silver alert routing
 
 - Gold `XAUUSDT` and Silver `XAGUSDT` use the same webhook service.
-- Entry and informational messages are forwarded unchanged.
-- A message beginning with `/close` is treated as a forced-close command and forwarded unchanged. This includes `/close xauusdt` and `/close xagusdt`.
-- TP/SL exit notifications are suppressed server-side. TP/SL entry fields are not filtered because the filter only runs on messages classified as exit reports.
-- Detailed exit reports (for example Time Exit, Overnight Exit, or Equity Guard) are forwarded only when the Render environment variable `DETAILED_EXIT_ENABLED=true`.
-- For structured JSON reports, `detailed_exit_enabled` or `enable_detailed_exit_notification` may additionally disable an individual report. A payload setting cannot override a Render-level `DETAILED_EXIT_ENABLED=false`.
-- Forced `/close` commands are not controlled by the detailed-report switch; a close command still passes when detailed reporting is disabled.
+- Entry messages are synchronized using the TradingView order-fill price and filled contracts before forwarding to Telegram.
+- Silver's Pine entry metadata tells the forwarder whether SL is percentage-based or range-based, plus the RR and price tick. The forwarder reconstructs the active SL/TP from the actual TradingView strategy fill, then strips all internal metadata before forwarding.
+- A message beginning with `/close` is treated as a forced-close command and forwarded unchanged after internal fill metadata is removed. This includes `/close xauusdt` and `/close xagusdt`.
+- TP/SL order-fill alerts are recorded in the SQLite `events` table with status `suppressed`; they are acknowledged to TradingView but are not sent to Telegram.
+- Entry messages that contain TP/SL fields are not suppressed.
+- Detailed forced-exit reports (Time Exit, Overnight Exit, Equity Guard) are forwarded only when Render `DETAILED_EXIT_ENABLED=true`.
+- For structured JSON detailed reports, `detailed_exit_enabled` or `enable_detailed_exit_notification` can additionally disable one report.
 - The unresolved literal TradingView placeholder `{{strategy.order.alert_message}}` is ignored.
-- SQLite event logging and duplicate-request suppression protect against repeated webhook delivery.
+- Duplicate requests are suppressed, including already-suppressed TP/SL events.
+
+## Required TradingView alert setup
+
+Select the strategy alert condition **Order fills and alert() function calls**.
+
+For the Silver fill-synchronized script, set the TradingView Message field to exactly:
+
+```text
+{{strategy.order.alert_message}}
+__FB_FILL_PRICE__={{strategy.order.price}}
+__FB_FILL_QTY__={{strategy.order.contracts}}
+```
+
+Webhook URL:
+
+`https://falconbull-telegram-forwarder-7rdn.onrender.com/webhook`
+
+The alert's order-price placeholder is the TradingView broker-emulator fill price, not a guaranteed Binance/Cornix execution fill. Actual exchange fills can differ slightly because of slippage and execution timing.
 
 ## Render deployment
 
@@ -22,29 +41,17 @@ Start: `uvicorn app:APP --host 0.0.0.0 --port $PORT`
 
 Health endpoint: `/health`
 
-Set environment variables: `WEBHOOK_SECRET`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `DETAILED_EXIT_ENABLED=true`. `DB_PATH` is optional.
+Environment variables: `WEBHOOK_SECRET`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `DETAILED_EXIT_ENABLED=true`. `DB_PATH` is optional.
 
-TradingView webhook URL: `https://YOUR-SERVICE.onrender.com/webhook`.
+## Event inspection
 
-## Structured exit payload example
+Open `/events` to inspect recent records. TP/SL events should appear with:
+- `kind: "exit"`
+- `reason: "stop-loss"` or `"take-profit"`
+- `status: "suppressed"`
 
-```json
-{
-  "secret": "YOUR_WEBHOOK_SECRET",
-  "event": "exit",
-  "symbol": "XAUUSDT",
-  "strategy": "GOLD",
-  "side": "LONG",
-  "exit_reason": "time exit",
-  "detailed_exit_enabled": true,
-  "text": "Readable exit report text"
-}
-```
-
-Use `exit_reason: "take-profit"` or `exit_reason: "stop-loss"` for TP/SL test cases; the forwarder will acknowledge and suppress those reports. A forced-close instruction should be sent as the message text `/close xauusdt` or `/close xagusdt`.
-
-For plain-text Pine Script alerts, the Render `DETAILED_EXIT_ENABLED` setting is the master switch for detailed reports because the plain-text message does not carry a separate checkbox value. The forwarder does not read TradingView Inputs directly.
+Entry events are recorded as normal and forwarded to Telegram. Forced-close messages are forwarded.
 
 ## Testing
 
-Test with a private Telegram channel before production use. Verify both symbols, TP/SL suppression, forced-close delivery, and detailed-report enable/disable behavior. This service is a Telegram message relay only.
+Test with a private Telegram channel and Binance demo first. Verify entry prices/SL/TP in the forwarded message, confirm SL/TP events appear in `/events` as suppressed, and confirm forced-close messages still forward. This service is a Telegram relay only.

@@ -13,7 +13,7 @@ import httpx
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse
 
-APP = FastAPI(title="FalconBull Telegram Forwarder", version="1.3.0")
+APP = FastAPI(title="FalconBull Telegram Forwarder", version="1.4.0")
 logger = logging.getLogger("falconbull.forwarder")
 # Render Free has a writable ephemeral filesystem. Ignore legacy /var/data values.
 _configured_db_path = os.getenv("DB_PATH", "")
@@ -64,6 +64,132 @@ def optional_bool(p: dict, *keys):
         if normalized in ("0", "false", "no", "off", "disabled"):
             return False
     return None
+
+def _decimal_value(value):
+    try:
+        from decimal import Decimal, InvalidOperation
+        result = Decimal(str(value).strip())
+        return result if result.is_finite() else None
+    except Exception:
+        return None
+
+def _format_decimal(value):
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+def _format_money(value):
+    from decimal import Decimal, ROUND_HALF_UP
+    return f"{value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+
+def _round_to_tick(value, tick):
+    from decimal import Decimal, ROUND_HALF_UP
+    if not tick or tick <= 0:
+        return value
+    precision = max(0, -tick.as_tuple().exponent)
+    rounded = (value / tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * tick
+    return f"{rounded:.{precision}f}"
+
+def _replace_text_line(message: str, label: str, value: str) -> str:
+    pattern = rf"(?im)^(\s*{re.escape(label)}\s*:\s*).*$"
+    return re.sub(pattern, lambda match: match.group(1) + value, message)
+
+def prepare_message(message: str):
+    """Strip TradingView fill metadata and synchronize entry prices before Telegram delivery."""
+    raw = str(message or "")
+    fill_match = re.search(r"(?m)^\s*__FB_FILL_PRICE__\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*$", raw)
+    qty_match = re.search(r"(?m)^\s*__FB_FILL_QTY__\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*$", raw)
+    meta_match = re.search(r"(?m)^\s*__FB_META__\|([^\r\n]+)\s*$", raw)
+    meta = {}
+    if meta_match:
+        for item in meta_match.group(1).split("|"):
+            if "=" in item:
+                key, value = item.split("=", 1)
+                meta[key.strip().lower()] = value.strip()
+
+    # These control lines must never reach Telegram/Cornix, including on /close messages.
+    clean = re.sub(r"(?m)^\s*__FB_(?:META__\|.*|FILL_PRICE__=.*|FILL_QTY__=.*)\s*$\n?", "", raw).strip()
+    if not fill_match or not meta:
+        return clean
+
+    fill = _decimal_value(fill_match.group(1))
+    if fill is None or fill <= 0:
+        return clean
+
+    side = meta.get("side", "").upper()
+    sl_mode = meta.get("sl_mode", "").upper()
+    tick = _decimal_value(meta.get("tick_size", "0"))
+    sl_pct = _decimal_value(meta.get("sl_pct", "0"))
+    rr = _decimal_value(meta.get("rr", "0"))
+    tp_enabled = meta.get("tp_enabled", "false").lower() in ("true", "1", "yes", "on")
+    range_low = _decimal_value(meta.get("range_low", ""))
+    range_high = _decimal_value(meta.get("range_high", ""))
+
+    if side not in ("LONG", "SHORT"):
+        return clean
+    if sl_mode == "PCT" and sl_pct is not None:
+        factor = sl_pct / _decimal_value("100")
+        stop = fill * (1 - factor) if side == "LONG" else fill * (1 + factor)
+    elif sl_mode == "RANGE":
+        stop = range_low if side == "LONG" else range_high
+    else:
+        return clean
+    if stop is None:
+        return clean
+
+    fill_text = _round_to_tick(fill, tick)
+    stop_text = _round_to_tick(stop, tick)
+    target_text = None
+    if tp_enabled and rr is not None and rr > 0:
+        distance = abs(fill - stop)
+        target = fill + distance * rr if side == "LONG" else fill - distance * rr
+        target_text = _round_to_tick(target, tick)
+
+    # The normal templates are plain text; Custom JSON templates are also supported.
+    if clean.lstrip().startswith("{"):
+        try:
+            data = json.loads(clean)
+            replacements = {
+                "entry": fill_text,
+                "sl": stop_text,
+                "tp": target_text if target_text is not None else "Disabled",
+            }
+            if qty_match:
+                replacements["quantity"] = _format_decimal(_decimal_value(qty_match.group(1)))
+            for key, value in replacements.items():
+                if key in data:
+                    data[key] = value
+            if qty_match and "qty" in data:
+                data["qty"] = _format_decimal(_decimal_value(qty_match.group(1)))
+            qty_value = _decimal_value(qty_match.group(1)) if qty_match else _decimal_value(str(data.get("quantity", "")))
+            leverage = _decimal_value(str(data.get("leverage", "")))
+            if qty_value is not None:
+                notional = qty_value * fill
+                if "notional" in data:
+                    data["notional"] = _format_money(notional)
+                if leverage and leverage > 0 and "margin" in data:
+                    data["margin"] = _format_money(notional / leverage)
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        except Exception:
+            # If the optional JSON template is malformed, still forward the cleaned text.
+            return clean
+
+    clean = _replace_text_line(clean, "Entry", fill_text)
+    clean = _replace_text_line(clean, "SL", stop_text)
+    if target_text is not None:
+        clean = _replace_text_line(clean, "TP", target_text)
+    else:
+        clean = _replace_text_line(clean, "TP", "Disabled")
+
+    qty_value = _decimal_value(qty_match.group(1)) if qty_match else None
+    leverage_match = re.search(r"(?im)^\s*Leverage\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*x?\s*$", clean)
+    leverage = _decimal_value(leverage_match.group(1)) if leverage_match else None
+    if qty_value is not None:
+        clean = _replace_text_line(clean, "Quantity", _format_decimal(qty_value))
+        notional = qty_value * fill
+        clean = _replace_text_line(clean, "Notional", f"{_format_money(notional)} USDT")
+        if leverage is not None and leverage > 0:
+            clean = _replace_text_line(clean, "Margin", f"{_format_money(notional / leverage)} USDT")
+    return clean
 
 def is_exit_report(kind: str, message: str) -> bool:
     """Identify exit reports without matching TP/SL fields in normal entry alerts."""
@@ -132,7 +258,7 @@ def claim_event(event_key: str, kind: str, symbol: str, strategy: str, reason: s
     try:
         con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT received_at,status FROM events WHERE event_key=?", (event_key,)).fetchone()
-        if row and now - float(row[0]) < DEDUP_WINDOW_SECONDS and row[1] in ("processing", "sent"):
+        if row and now - float(row[0]) < DEDUP_WINDOW_SECONDS and row[1] in ("processing", "sent", "suppressed"):
             con.commit()
             return False, row[1]
         con.execute("""INSERT INTO events(event_key,received_at,received_iso,kind,symbol,strategy,reason,telegram_text,status)
@@ -239,25 +365,30 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 
     # TradingView can emit this unresolved template when an alert is configured
     # with the wrong trigger type. Never forward it as a Telegram message.
-    if message.strip() == "{{strategy.order.alert_message}}":
+    if message.lstrip().startswith("{{strategy.order.alert_message}}"):
         logger.warning("Ignored unresolved TradingView order-alert placeholder")
         return JSONResponse({"ok": True, "ignored": True, "reason": "unresolved_order_alert_placeholder"})
-    kind, symbol, strategy, reason, classified_text = classify(payload, raw_text)
+    # Resolve Pine's order-fill metadata before classifying or forwarding the message.
+    message = prepare_message(message)
+    payload["text"] = message
+    kind, symbol, strategy, reason, classified_text = classify(payload, message)
     is_forced_close = message.lstrip().lower().startswith("/close")
+    suppress_reason = ""
     if is_forced_close:
         # Forced-close commands are operational instructions, not detailed exit reports.
         # Always forward them even when detailed exit reporting is disabled.
         kind = "forced_close"
     elif is_exit_report(kind, message):
         if is_take_profit_or_stop_loss(reason, message):
-            logger.info("Ignored TP/SL exit notification symbol=%s reason=%s", symbol, reason or "parsed_from_message")
-            return JSONResponse({"ok": True, "ignored": True, "reason": "tp_sl_exit_suppressed"})
-        payload_detail_enabled = optional_bool(
-            payload, "detailed_exit_enabled", "enable_detailed_exit_notification"
-        )
-        if not DETAILED_EXIT_ENABLED or payload_detail_enabled is False:
-            logger.info("Ignored detailed exit report because reporting is disabled symbol=%s", symbol)
-            return JSONResponse({"ok": True, "ignored": True, "reason": "detailed_exit_reporting_disabled"})
+            suppress_reason = "tp_sl_exit_suppressed"
+            logger.info("Recording TP/SL exit without Telegram forwarding symbol=%s reason=%s", symbol, reason or "parsed_from_message")
+        else:
+            payload_detail_enabled = optional_bool(
+                payload, "detailed_exit_enabled", "enable_detailed_exit_notification"
+            )
+            if not DETAILED_EXIT_ENABLED or payload_detail_enabled is False:
+                suppress_reason = "detailed_exit_reporting_disabled"
+                logger.info("Recording detailed exit as suppressed because reporting is disabled symbol=%s", symbol)
 
     supplied_id = pick(payload, "event_id", "idempotency_key", "alert_id") or request.headers.get("X-Idempotency-Key", "")
     event_key = hashlib.sha256(supplied_id.encode("utf-8")).hexdigest() if supplied_id else hashlib.sha256(raw).hexdigest()
@@ -276,6 +407,16 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 
     if not claimed:
         return JSONResponse({"ok": True, "duplicate": True, "status": prior_status})
+
+    if suppress_reason:
+        try:
+            finish_event(event_key, "suppressed", "")
+        except Exception:
+            logger.exception("Suppressed event received, but status could not be saved")
+        return JSONResponse({
+            "ok": True, "duplicate": False, "forwarded": False,
+            "suppressed": True, "reason": suppress_reason, "status": "suppressed"
+        })
 
     # Return immediately; Telegram is sent after the HTTP response.
     background_tasks.add_task(deliver_telegram_background, event_key, message)
