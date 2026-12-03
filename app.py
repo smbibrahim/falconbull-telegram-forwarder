@@ -13,7 +13,7 @@ import httpx
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse
 
-APP = FastAPI(title="FalconBull Telegram Forwarder", version="1.2.0")
+APP = FastAPI(title="FalconBull Telegram Forwarder", version="1.3.0")
 logger = logging.getLogger("falconbull.forwarder")
 # Render Free has a writable ephemeral filesystem. Ignore legacy /var/data values.
 _configured_db_path = os.getenv("DB_PATH", "")
@@ -50,6 +50,37 @@ def pick(p: dict, *keys, default=""):
             return str(v).strip()
     return default
 
+def optional_bool(p: dict, *keys):
+    """Return a parsed payload boolean, or None when the field is not supplied."""
+    for key in keys:
+        if key not in p or p[key] is None:
+            continue
+        value = p[key]
+        if isinstance(value, bool):
+            return value
+        normalized = str(value).strip().lower()
+        if normalized in ("1", "true", "yes", "on", "enabled"):
+            return True
+        if normalized in ("0", "false", "no", "off", "disabled"):
+            return False
+    return None
+
+def is_exit_report(kind: str, message: str) -> bool:
+    """Identify exit reports without matching TP/SL fields in normal entry alerts."""
+    normalized_kind = str(kind or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized_kind in ("exit", "trade_exit", "exit_report", "closed_trade", "close"):
+        return True
+    return bool(re.search(r"\b(?:LONG|SHORT)\s+EXIT\b|\bEXIT\s+(?:REPORT|NOTIFICATION)\b", message, re.I))
+
+def is_take_profit_or_stop_loss(reason: str, message: str) -> bool:
+    """Detect TP/SL reasons only in an already-identified exit report."""
+    candidate = str(reason or "").strip()
+    if not candidate:
+        match = re.search(r"(?:EXIT\s+REASON|REASON)\s*[:=]\s*([^\r\n|]+)", message, re.I)
+        candidate = match.group(1).strip() if match else ""
+    normalized = re.sub(r"[^a-z0-9]+", " ", candidate.lower()).strip()
+    return bool(re.match(r"^(?:sl|stop loss|stoploss|tp|take profit|takeprofit)(?:$|\s)", normalized))
+
 def classify(p: dict, raw: str):
     text = pick(p, "text", "alert_message", "message", "content", default=raw)
     kind = pick(p, "event", "kind", "type", "action").lower()
@@ -60,10 +91,18 @@ def classify(p: dict, raw: str):
     if not kind:
         kind = "exit" if any(x in upper for x in ("EXIT", "CLOSE", "STOP-LOSS", "STOP LOSS", "TAKE-PROFIT", "TAKE PROFIT")) else ("entry" if any(x in upper for x in ("ENTRY", "LONG", "SHORT")) else "text")
     if not reason:
-        for token, val in (("STOP-LOSS", "stop-loss"), ("STOP LOSS", "stop-loss"), ("TAKE-PROFIT", "take-profit"), ("TAKE PROFIT", "take-profit"), ("EQUITY GUARD", "equity guard"), ("TIME EXIT", "time exit"), ("OVERNIGHT", "overnight exit")):
+        for token, val in (
+            ("STOP-LOSS", "stop-loss"), ("STOP LOSS", "stop-loss"), ("STOPLOSS", "stop-loss"),
+            ("TAKE-PROFIT", "take-profit"), ("TAKE PROFIT", "take-profit"), ("TAKEPROFIT", "take-profit"),
+            ("EQUITY GUARD", "equity guard"), ("TIME EXIT", "time exit"), ("OVERNIGHT", "overnight exit")
+        ):
             if token in upper:
                 reason = val
                 break
+    if not reason:
+        reason_match = re.search(r"(?:EXIT\s+REASON|REASON)\s*[:=]\s*([^\r\n|]+)", text, re.I)
+        if reason_match:
+            reason = reason_match.group(1).strip()
     if not symbol:
         m = re.search(r"\b(XAUUSDT|XAGUSDT|BTCUSDT|ETHUSDT)\b", upper)
         if m:
@@ -204,8 +243,21 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
         logger.warning("Ignored unresolved TradingView order-alert placeholder")
         return JSONResponse({"ok": True, "ignored": True, "reason": "unresolved_order_alert_placeholder"})
     kind, symbol, strategy, reason, classified_text = classify(payload, raw_text)
-    if message.lower().startswith("/close"):
+    is_forced_close = message.lstrip().lower().startswith("/close")
+    if is_forced_close:
+        # Forced-close commands are operational instructions, not detailed exit reports.
+        # Always forward them even when detailed exit reporting is disabled.
         kind = "forced_close"
+    elif is_exit_report(kind, message):
+        if is_take_profit_or_stop_loss(reason, message):
+            logger.info("Ignored TP/SL exit notification symbol=%s reason=%s", symbol, reason or "parsed_from_message")
+            return JSONResponse({"ok": True, "ignored": True, "reason": "tp_sl_exit_suppressed"})
+        payload_detail_enabled = optional_bool(
+            payload, "detailed_exit_enabled", "enable_detailed_exit_notification"
+        )
+        if not DETAILED_EXIT_ENABLED or payload_detail_enabled is False:
+            logger.info("Ignored detailed exit report because reporting is disabled symbol=%s", symbol)
+            return JSONResponse({"ok": True, "ignored": True, "reason": "detailed_exit_reporting_disabled"})
 
     supplied_id = pick(payload, "event_id", "idempotency_key", "alert_id") or request.headers.get("X-Idempotency-Key", "")
     event_key = hashlib.sha256(supplied_id.encode("utf-8")).hexdigest() if supplied_id else hashlib.sha256(raw).hexdigest()
