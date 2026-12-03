@@ -77,6 +77,10 @@ def _format_decimal(value):
     text = format(value, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
 
+def _format_money(value):
+    from decimal import Decimal, ROUND_HALF_UP
+    return f"{value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+
 def _round_to_tick(value, tick):
     from decimal import Decimal, ROUND_HALF_UP
     if not tick or tick <= 0:
@@ -161,9 +165,9 @@ def prepare_message(message: str):
             if qty_value is not None:
                 notional = qty_value * fill
                 if "notional" in data:
-                    data["notional"] = _format_decimal(notional)
+                    data["notional"] = _format_money(notional)
                 if leverage and leverage > 0 and "margin" in data:
-                    data["margin"] = _format_decimal(notional / leverage)
+                    data["margin"] = _format_money(notional / leverage)
             return json.dumps(data, ensure_ascii=False, indent=2)
         except Exception:
             # If the optional JSON template is malformed, still forward the cleaned text.
@@ -182,9 +186,9 @@ def prepare_message(message: str):
     if qty_value is not None:
         clean = _replace_text_line(clean, "Quantity", _format_decimal(qty_value))
         notional = qty_value * fill
-        clean = _replace_text_line(clean, "Notional", f"{_format_decimal(notional)} USDT")
+        clean = _replace_text_line(clean, "Notional", f"{_format_money(notional)} USDT")
         if leverage is not None and leverage > 0:
-            clean = _replace_text_line(clean, "Margin", f"{_format_decimal(notional / leverage)} USDT")
+            clean = _replace_text_line(clean, "Margin", f"{_format_money(notional / leverage)} USDT")
     return clean
 
 def is_exit_report(kind: str, message: str) -> bool:
@@ -361,7 +365,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 
     # TradingView can emit this unresolved template when an alert is configured
     # with the wrong trigger type. Never forward it as a Telegram message.
-    if message.strip() == "{{strategy.order.alert_message}}":
+    if message.lstrip().startswith("{{strategy.order.alert_message}}"):
         logger.warning("Ignored unresolved TradingView order-alert placeholder")
         return JSONResponse({"ok": True, "ignored": True, "reason": "unresolved_order_alert_placeholder"})
     # Resolve Pine's order-fill metadata before classifying or forwarding the message.
