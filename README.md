@@ -6,7 +6,7 @@ Standalone FastAPI webhook relay from TradingView to one shared Telegram channel
 
 - Gold `XAUUSDT` and Silver `XAGUSDT` use the same webhook service.
 - Entry messages are synchronized using the TradingView order-fill price and filled contracts before forwarding to Telegram.
-- Silver's Pine entry metadata tells the forwarder whether SL is percentage-based or range-based, plus the RR and price tick. The forwarder reconstructs the active SL/TP from the actual TradingView strategy fill, then strips all internal metadata before forwarding.
+- The Gold XAU v1.8.11 and Silver XAG v1.8.11 companion scripts send the metadata required by the forwarder: SL mode, SL percentage, RR, tick size and range bounds. The forwarder reconstructs active Entry/SL/TP using the TradingView strategy-emulator fill, then strips internal metadata before forwarding.
 - A message beginning with `/close` is treated as a forced-close command and forwarded unchanged after internal fill metadata is removed. This includes `/close xauusdt` and `/close xagusdt`.
 - TP/SL order-fill alerts are recorded in the SQLite `events` table with status `suppressed`; they are acknowledged to TradingView but are not sent to Telegram.
 - Entry messages that contain TP/SL fields are not suppressed.
@@ -19,7 +19,7 @@ Standalone FastAPI webhook relay from TradingView to one shared Telegram channel
 
 Select the strategy alert condition **Order fills and alert() function calls**.
 
-For the Silver fill-synchronized script, set the TradingView Message field to exactly:
+For either the Gold or Silver fill-synchronized Pine script, set the TradingView Message field to exactly:
 
 ```text
 {{strategy.order.alert_message}}
