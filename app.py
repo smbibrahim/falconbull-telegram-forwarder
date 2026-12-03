@@ -197,6 +197,12 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
     message = pick(payload, "text", "alert_message", "message", "content", default=raw_text).strip()
     if not message:
         raise HTTPException(400, "Empty message")
+
+    # TradingView can emit this unresolved template when an alert is configured
+    # with the wrong trigger type. Never forward it as a Telegram message.
+    if message.strip() == "{{strategy.order.alert_message}}":
+        logger.warning("Ignored unresolved TradingView order-alert placeholder")
+        return JSONResponse({"ok": True, "ignored": True, "reason": "unresolved_order_alert_placeholder"})
     kind, symbol, strategy, reason, classified_text = classify(payload, raw_text)
     if message.lower().startswith("/close"):
         kind = "forced_close"
