@@ -70,16 +70,16 @@ def is_exit_report(kind: str, message: str) -> bool:
     normalized_kind = str(kind or "").strip().lower().replace("-", "_").replace(" ", "_")
     if normalized_kind in ("exit", "trade_exit", "exit_report", "closed_trade", "close"):
         return True
-    return bool(re.search(r"\\b(?:LONG|SHORT)\\s+EXIT\\b|\\bEXIT\\s+(?:REPORT|NOTIFICATION)\\b", message, re.I))
+    return bool(re.search(r"\b(?:LONG|SHORT)\s+EXIT\b|\bEXIT\s+(?:REPORT|NOTIFICATION)\b", message, re.I))
 
 def is_take_profit_or_stop_loss(reason: str, message: str) -> bool:
     """Detect TP/SL reasons only in an already-identified exit report."""
     candidate = str(reason or "").strip()
     if not candidate:
-        match = re.search(r"(?:EXIT\\s+REASON|REASON)\\s*[:=]\\s*([^\\r\\n|]+)", message, re.I)
+        match = re.search(r"(?:EXIT\s+REASON|REASON)\s*[:=]\s*([^\r\n|]+)", message, re.I)
         candidate = match.group(1).strip() if match else ""
     normalized = re.sub(r"[^a-z0-9]+", " ", candidate.lower()).strip()
-    return bool(re.match(r"^(?:sl|stop loss|stoploss|tp|take profit|takeprofit)(?:$|\\s)", normalized))
+    return bool(re.match(r"^(?:sl|stop loss|stoploss|tp|take profit|takeprofit)(?:$|\s)", normalized))
 
 def classify(p: dict, raw: str):
     text = pick(p, "text", "alert_message", "message", "content", default=raw)
@@ -100,7 +100,7 @@ def classify(p: dict, raw: str):
                 reason = val
                 break
     if not reason:
-        reason_match = re.search(r"(?:EXIT\\s+REASON|REASON)\\s*[:=]\\s*([^\\r\\n|]+)", text, re.I)
+        reason_match = re.search(r"(?:EXIT\s+REASON|REASON)\s*[:=]\s*([^\r\n|]+)", text, re.I)
         if reason_match:
             reason = reason_match.group(1).strip()
     if not symbol:
