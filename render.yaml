@@ -2,15 +2,11 @@ services:
   - type: web
     name: falconbull-telegram-forwarder
     runtime: python
-    plan: starter
+    plan: free
     region: singapore
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app:APP --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
-    disk:
-      name: falconbull-events
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: WEBHOOK_SECRET
         sync: false
@@ -18,9 +14,11 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
-      - key: CLOSE_COMMAND_TEMPLATE
-        value: /close
       - key: DETAILED_EXIT_ENABLED
         value: "true"
       - key: DB_PATH
-        value: /var/data/falconbull_events.db
+        value: /tmp/falconbull_events.sqlite3
+      - key: DEDUP_WINDOW_SECONDS
+        value: "180"
+      - key: TELEGRAM_TIMEOUT_SECONDS
+        value: "12"
