@@ -5,13 +5,16 @@ import hashlib
 import sqlite3
 import re
 import time
+import asyncio
+import logging
 from datetime import datetime, timezone
 
 import httpx
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
 from fastapi.responses import JSONResponse
 
-APP = FastAPI(title="FalconBull Telegram Forwarder", version="1.1.0")
+APP = FastAPI(title="FalconBull Telegram Forwarder", version="1.2.0")
+logger = logging.getLogger("falconbull.forwarder")
 # Render Free has a writable ephemeral filesystem. Ignore legacy /var/data values.
 _configured_db_path = os.getenv("DB_PATH", "")
 DB_PATH = (_configured_db_path if _configured_db_path and not _configured_db_path.startswith("/var/data/")
@@ -113,6 +116,30 @@ def finish_event(event_key: str, status: str, message_id: str = ""):
     finally:
         con.close()
 
+async def deliver_telegram_background(event_key: str, message: str):
+    """Send after returning HTTP 200; TradingView cancels webhook requests after 3 seconds."""
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            result = await send_telegram(message)
+            message_id = str((result.get("result") or {}).get("message_id", ""))
+            try:
+                finish_event(event_key, "sent", message_id)
+            except Exception:
+                logger.exception("Telegram sent, but event status could not be saved")
+            logger.info("Telegram delivery succeeded event=%s attempt=%s", event_key[:12], attempt)
+            return
+        except Exception as exc:
+            last_error = exc
+            logger.warning("Telegram attempt %s/3 failed event=%s error=%s", attempt, event_key[:12], type(exc).__name__)
+            if attempt < 3:
+                await asyncio.sleep(attempt * 0.5)
+    try:
+        finish_event(event_key, "failed", "")
+    except Exception:
+        logger.exception("Failed to record Telegram delivery failure")
+    logger.error("Telegram delivery failed event=%s error=%s", event_key[:12], type(last_error).__name__ if last_error else "unknown")
+
 async def send_telegram(text: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         raise RuntimeError("Telegram credentials are not configured")
@@ -157,7 +184,7 @@ async def events(limit: int = 25):
         return JSONResponse({"events": [], "warning": f"event history unavailable: {type(exc).__name__}"}, status_code=200)
 
 @APP.post("/webhook")
-async def webhook(request: Request):
+async def webhook(request: Request, background_tasks: BackgroundTasks):
     raw = await request.body()
     if len(raw) > MAX_BODY_BYTES:
         raise HTTPException(413, "Payload too large")
@@ -180,7 +207,6 @@ async def webhook(request: Request):
     try:
         claimed, prior_status = claim_event(event_key, kind, symbol, strategy, reason, message or classified_text)
     except Exception:
-        # Optional event history must never prevent a Telegram delivery.
         now = time.time()
         for key, seen_at in list(_memory_seen.items()):
             if now - seen_at > DEDUP_WINDOW_SECONDS:
@@ -193,18 +219,7 @@ async def webhook(request: Request):
     if not claimed:
         return JSONResponse({"ok": True, "duplicate": True, "status": prior_status})
 
-    try:
-        result = await send_telegram(message)
-        message_id = str((result.get("result") or {}).get("message_id", ""))
-        try:
-            finish_event(event_key, "sent", message_id)
-        except Exception:
-            pass
-        return JSONResponse({"ok": True, "duplicate": False, "kind": kind, "symbol": symbol,
-                             "status": "forwarded", "telegram_message_id": message_id})
-    except Exception as exc:
-        try:
-            finish_event(event_key, "failed", "")
-        except Exception:
-            pass
-        raise HTTPException(502, f"Telegram delivery failed: {type(exc).__name__}")
+    # Return immediately; Telegram is sent after the HTTP response.
+    background_tasks.add_task(deliver_telegram_background, event_key, message)
+    return JSONResponse({"ok": True, "duplicate": False, "kind": kind, "symbol": symbol,
+                         "status": "accepted_for_telegram_delivery"})
