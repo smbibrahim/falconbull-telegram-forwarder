@@ -138,9 +138,13 @@ def prepare_message(message: str):
 
     fill_text = _round_to_tick(fill, tick)
     stop_text = _round_to_tick(stop, tick)
+    # Match Pine's bracket calculation: round the active stop to the exchange
+    # tick first, then calculate the RR target from that rounded stop.
+    rounded_stop = _decimal_value(str(stop_text))
     target_text = None
     if tp_enabled and rr is not None and rr > 0:
-        distance = abs(fill - stop)
+        active_stop = rounded_stop if rounded_stop is not None else stop
+        distance = abs(fill - active_stop)
         target = fill + distance * rr if side == "LONG" else fill - distance * rr
         target_text = _round_to_tick(target, tick)
 

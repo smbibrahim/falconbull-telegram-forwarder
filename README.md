@@ -55,3 +55,9 @@ Entry events are recorded as normal and forwarded to Telegram. Forced-close mess
 ## Testing
 
 Test with a private Telegram channel and Binance demo first. Verify entry prices/SL/TP in the forwarded message, confirm SL/TP events appear in `/events` as suppressed, and confirm forced-close messages still forward. This service is a Telegram relay only.
+
+### TP tick-rounding synchronization
+
+For percentage-based stops, the forwarder first rounds the active stop-loss to the instrument tick size, then calculates the risk distance and the RR take-profit from that rounded stop. This matches the Pine strategy's active bracket calculation and avoids one-tick TP differences caused by calculating the target from an unrounded stop.
+
+Example (XAG tick size 0.01): SHORT entry 44.78, 1% raw stop 45.2278 -> rounded SL 45.23; rounded risk distance 0.45; RR 4 TP = 44.78 - (0.45 × 4) = 42.98.
